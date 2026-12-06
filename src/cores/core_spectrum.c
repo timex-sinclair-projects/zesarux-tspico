@@ -341,6 +341,7 @@ void core_spectrum_fin_frame_pantalla(void)
     }
 
 
+    digitizer_frame_base_tstates +=screen_testados_total;   //video digitizer clock
     t_estados -=screen_testados_total;
 
     //Para paperboy, thelosttapesofalbion0 y otros que hacen letras en el border, para que no se desplacen en diagonal
