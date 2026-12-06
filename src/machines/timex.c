@@ -21,6 +21,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "cpu.h"
 #include "timex.h"
@@ -690,4 +691,213 @@ void set_timex_port_ff(z80_byte value)
 
 	}
 
+}
+
+// ---------------------------------------------------------------------------
+// SMUG/Michaud video digitizer (1987), legacy port 00h: a virtual board.
+//
+// The 1987 board sampled one column per video field. This model runs the same
+// timing from a still picture so the original software (Videotex, Eye By
+// Night) can be tested unmodified. See DIGITIZER.md and the ts2068-video-
+// digitizer repository (SPEC.md, HARDWARE.md section 3).
+//
+//  OUT 00h  bits 0-2  threshold code into the comparator ladder
+//           bit 3     timer run (1) / reset (0); 0->1 starts a capture
+//  IN  00h  bit 0     strobe, active low: low for the first DIGITIZER_STROBE_US
+//                     of every line and for the whole of field lines 0-2 (vsync)
+//           bit 1     sample: 1 = brighter than threshold[code] (paper/white)
+//
+// Environment:
+//  DIGITIZER_IMAGE    8-bit PGM (P5) file, or bars / ramp / vramp / checker
+//  DIGITIZER_LEVELS   asc (default, Videotex order) / desc (Eye By Night order)
+//                     / swap (33K and 6.8K resistors exchanged)
+//  DIGITIZER_BRIGHT   brightness offset added to the picture, -255..255
+//  DIGITIZER_SKIP     field after the bit-3 reset that samples the left edge of
+//                     active video (default 96: Videotex's first column)
+//  DIGITIZER_STRETCH  active-line samples (of 720) per field (default 2.8125)
+//  DIGITIZER_TOP      first field line of the picture (default 55: Videotex's
+//                     first screen row)
+//  DIGITIZER_LINES    field lines the picture spans (default 192)
+//
+// With the defaults a 256x192 picture comes through Videotex pixel for pixel.
+// Eye By Night's own framing constants (100 fields, delay 150) show it 5
+// columns further right and about 10 lines higher, as on the real board.
+//  DIGITIZER_STROBE_US  line strobe width in us (default 11)
+//  DIGITIZER_LOG=1    print each OUT and capture start to stderr
+// ---------------------------------------------------------------------------
+
+#define DIG_W 720
+#define DIG_H 240
+#define DIG_CLOCK_HZ 3528000.0        //TS2068 CPU clock
+#define DIG_LINE_US 63.5555556        //NTSC line
+#define DIG_FIELD_LINES 262
+#define DIG_VSYNC_LINES 3
+
+z80_64bit digitizer_frame_base_tstates=0;  //advanced by the core at each frame wrap
+
+static int digitizer_initialized=0;
+static int digitizer_enabled=0;
+static int digitizer_log=0;
+static z80_byte *digitizer_luma=NULL;      //the picture at its own size, digitizer_w x digitizer_h
+static int digitizer_w=DIG_W, digitizer_h=DIG_H;
+static int digitizer_thr[8];
+static int digitizer_skip=96;
+static double digitizer_stretch=2.8125;
+static int digitizer_top=55;
+static int digitizer_lines=192;
+static double digitizer_strobe_us=11.0;
+static z80_byte digitizer_code=0;
+static int digitizer_running=0;
+static z80_64bit digitizer_reset_field=0;
+
+static double digitizer_env_double(const char *name,double def)
+{
+	const char *s=getenv(name);
+	if (s==NULL || *s==0) return def;
+	return atof(s);
+}
+
+static int digitizer_pgm_token(FILE *f)
+{
+	int c,v=0;
+	do {
+		c=fgetc(f);
+		if (c=='#') { while (c!='\n' && c!=EOF) c=fgetc(f); }
+	} while (c==' ' || c=='\t' || c=='\r' || c=='\n' || c=='#');
+	if (c<'0' || c>'9') return -1;
+	while (c>='0' && c<='9') { v=v*10+(c-'0'); c=fgetc(f); }
+	return v;
+}
+
+static int digitizer_load_pgm(const char *file)
+{
+	FILE *f=fopen(file,"rb");
+	if (f==NULL) { fprintf(stderr,"digitizer: cannot open %s\n",file); return 0; }
+	if (fgetc(f)!='P' || fgetc(f)!='5') { fprintf(stderr,"digitizer: %s is not a binary PGM (P5)\n",file); fclose(f); return 0; }
+	int w=digitizer_pgm_token(f), h=digitizer_pgm_token(f), maxv=digitizer_pgm_token(f);
+	if (w<=0 || h<=0 || maxv<=0 || maxv>255) { fprintf(stderr,"digitizer: %s: need an 8-bit PGM\n",file); fclose(f); return 0; }
+	z80_byte *src=malloc((size_t)w*h);
+	if (src==NULL || fread(src,1,(size_t)w*h,f)!=(size_t)w*h) { fprintf(stderr,"digitizer: %s is short\n",file); free(src); fclose(f); return 0; }
+	fclose(f);
+	size_t i;
+	for (i=0;i<(size_t)w*h;i++) src[i]=(z80_byte)(src[i]*255/maxv);
+	digitizer_luma=src;
+	digitizer_w=w;
+	digitizer_h=h;
+	fprintf(stderr,"digitizer: loaded %s (%dx%d)\n",file,w,h);
+	return 1;
+}
+
+static void digitizer_builtin(const char *name)
+{
+	int x,y;
+	for (y=0;y<DIG_H;y++) for (x=0;x<DIG_W;x++) {
+		int v;
+		if (!strcmp(name,"ramp")) v=x*255/(DIG_W-1);
+		else if (!strcmp(name,"vramp")) v=y*255/(DIG_H-1);
+		else if (!strcmp(name,"checker")) v=(((x/90)+(y/30))&1)?255:0;
+		else v=(x*8/DIG_W)*255/7;            //bars: 8 vertical bars, black to white
+		digitizer_luma[y*DIG_W+x]=(z80_byte)v;
+	}
+	fprintf(stderr,"digitizer: built-in picture %s\n",name);
+}
+
+static void digitizer_init(void)
+{
+	if (digitizer_initialized) return;
+	digitizer_initialized=1;
+
+	const char *img=getenv("DIGITIZER_IMAGE");
+	if (img==NULL || *img==0) return;
+
+	if (!strcmp(img,"bars") || !strcmp(img,"ramp") || !strcmp(img,"vramp") || !strcmp(img,"checker")) {
+		digitizer_luma=malloc(DIG_W*DIG_H);
+		if (digitizer_luma==NULL) return;
+		digitizer_builtin(img);
+	}
+	else if (!digitizer_load_pgm(img)) return;
+
+	int bright=(int)digitizer_env_double("DIGITIZER_BRIGHT",0);
+	if (bright) {
+		int i;
+		for (i=0;i<digitizer_w*digitizer_h;i++) {
+			int v=digitizer_luma[i]+bright;
+			digitizer_luma[i]=(z80_byte)(v<0?0:(v>255?255:v));
+		}
+	}
+
+	//Ascending ladder: a higher code is a higher reference, so fewer pixels read white
+	int asc[8],c;
+	for (c=0;c<8;c++) asc[c]=16+c*32;
+	const char *lv=getenv("DIGITIZER_LEVELS");
+	for (c=0;c<8;c++) {
+		if (lv!=NULL && !strcmp(lv,"desc")) digitizer_thr[c]=asc[7-c];
+		else if (lv!=NULL && !strcmp(lv,"swap")) digitizer_thr[c]=asc[((c&1)<<2)|(c&2)|((c>>2)&1)];
+		else digitizer_thr[c]=asc[c];
+	}
+
+	digitizer_skip=(int)digitizer_env_double("DIGITIZER_SKIP",96);
+	digitizer_stretch=digitizer_env_double("DIGITIZER_STRETCH",720.0/256.0);
+	digitizer_top=(int)digitizer_env_double("DIGITIZER_TOP",55);
+	digitizer_lines=(int)digitizer_env_double("DIGITIZER_LINES",192);
+	digitizer_strobe_us=digitizer_env_double("DIGITIZER_STROBE_US",11.0);
+	digitizer_log=(int)digitizer_env_double("DIGITIZER_LOG",0);
+	if (digitizer_lines<1) digitizer_lines=1;
+
+	digitizer_enabled=1;
+	fprintf(stderr,"digitizer: legacy board on port 00h, levels %s, skip %d, stretch %.4f\n",
+		lv?lv:"asc",digitizer_skip,digitizer_stretch);
+}
+
+int digitizer_port(z80_byte port_l)
+{
+	if (!digitizer_initialized) digitizer_init();
+	return digitizer_enabled && port_l==0x00;
+}
+
+//Where the virtual camera is now: field number, line in field, microseconds into the line
+static void digitizer_now(z80_64bit *field,int *line,double *in_line)
+{
+	double us=(double)(digitizer_frame_base_tstates+t_estados)*1e6/DIG_CLOCK_HZ;
+	double field_us=DIG_LINE_US*DIG_FIELD_LINES;
+	z80_64bit f=(z80_64bit)(us/field_us);
+	double phase=us-(double)f*field_us;
+	int l=(int)(phase/DIG_LINE_US);
+	if (l>=DIG_FIELD_LINES) l=DIG_FIELD_LINES-1;
+	*field=f;
+	*line=l;
+	*in_line=phase-l*DIG_LINE_US;
+}
+
+void digitizer_out(z80_byte value)
+{
+	z80_64bit field; int line; double in_line;
+	digitizer_now(&field,&line,&in_line);
+	int run=(value&8)?1:0;
+	if (run && !digitizer_running) {
+		digitizer_reset_field=field;
+		if (digitizer_log) fprintf(stderr,"digitizer: capture start, code %d (field %lld line %d)\n",value&7,(long long)field,line);
+	}
+	digitizer_running=run;
+	if (digitizer_log && (value&7)!=digitizer_code) fprintf(stderr,"digitizer: code %d\n",value&7);
+	digitizer_code=value&7;
+}
+
+z80_byte digitizer_in(void)
+{
+	z80_64bit field; int line; double in_line;
+	digitizer_now(&field,&line,&in_line);
+
+	int strobe_low=(line<DIG_VSYNC_LINES) || (in_line<digitizer_strobe_us);
+
+	int bright=0;
+	//The picture fills field lines DIGITIZER_TOP.. +DIGITIZER_LINES and the 720-sample active line
+	int row=(line-digitizer_top)*digitizer_h/digitizer_lines;
+	if (line>=digitizer_top && row<digitizer_h) {
+		z80_64bit since=digitizer_running?(field-digitizer_reset_field):0;
+		double x=(double)(since-digitizer_skip)*digitizer_stretch;
+		if (x>=0 && x<DIG_W) bright=digitizer_luma[row*digitizer_w+(int)(x*digitizer_w/DIG_W)]>digitizer_thr[digitizer_code];
+	}
+
+	return 0xFC | (bright?2:0) | (strobe_low?0:1);
 }

@@ -6266,6 +6266,7 @@ z80_byte lee_puerto_spectrum(z80_byte puerto_h,z80_byte puerto_l)
   ula_contend_port_early( port );
   ula_contend_port_late( port );
   z80_byte valor = lee_puerto_spectrum_no_time( puerto_h, puerto_l );
+  if (MACHINE_IS_TIMEX_TS_TC_2068 && digitizer_port(puerto_l)) valor=digitizer_in();   //video digitizer: after the bus timing, so the sample time is exact
 
   t_estados++;
 
@@ -9965,6 +9966,7 @@ void out_port_spectrum(z80_int puerto,z80_byte value)
 {
   if (MACHINE_IS_TIMEX_TS_TC_2068 && ((puerto&0xFF)==0x0E || (puerto&0xFF)==0x0F)) { tspico_hook_out(puerto&0xFF,value); return; }
   if (MACHINE_IS_TIMEX_TS_TC_2068 && megabank_port(puerto&0xFF)) { megabank_out(puerto&0xFF,value); return; }
+  if (MACHINE_IS_TIMEX_TS_TC_2068 && digitizer_port(puerto&0xFF)) { ula_contend_port_early( puerto ); digitizer_out(value); ula_contend_port_late( puerto ); t_estados++; return; }
   ula_contend_port_early( puerto );
   out_port_spectrum_no_time(puerto,value);
   ula_contend_port_late( puerto ); t_estados++;

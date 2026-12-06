@@ -15,6 +15,8 @@ What this branch (`tspico-device`) adds to upstream:
   (`src/operaciones.c`), TS-2068 only.
 - **The TS-2068 Megabank**, a 4 MB expansion-bank RAM card, off unless
   `MEGABANK_FILE` or `MEGABANK` is set: see [MEGABANK.md](MEGABANK.md).
+- **The 1987 video digitizer** (Sinc-Link/SMUG) on port 00h, fed a still
+  picture, off unless `DIGITIZER_IMAGE` is set: see [DIGITIZER.md](DIGITIZER.md).
 
 ## Running it
 

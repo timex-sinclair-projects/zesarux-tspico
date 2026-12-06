@@ -70,6 +70,12 @@ extern int megabank_port(z80_byte port_l);
 extern void megabank_out(z80_byte port_l,z80_byte value);
 extern z80_byte megabank_in(z80_byte port_l);
 
+//SMUG/Michaud video digitizer, legacy port 00h (timex.c)
+extern z80_64bit digitizer_frame_base_tstates;
+extern int digitizer_port(z80_byte port_l);
+extern void digitizer_out(z80_byte value);
+extern z80_byte digitizer_in(void);
+
 extern void timex_empty_dock_space(void);
 
 extern void timex_insert_dck_cartridge(char *filename);
