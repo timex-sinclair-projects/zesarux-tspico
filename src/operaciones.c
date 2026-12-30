@@ -3202,6 +3202,9 @@ set_visualmembuffer(dir);
                 if (timex_type_memory_paged[dir/8192]==TIMEX_MEMORY_TYPE_EXPANSION) {
                         if (!megabank_chunk_writable(dir/8192)) return;
                 }
+                else if (timex_type_memory_paged[dir/8192]==TIMEX_MEMORY_TYPE_DOCK) {
+                        if (!timex_dock_write(dir,valor)) return;
+                }
                 else if (dir<16384) {
                         //Segmento 0 o 1
                         int segmento=dir/8192;
@@ -6251,11 +6254,32 @@ static z80_byte tspico_bridge_xfer(z80_byte op, z80_byte value){
   return rep;
 }
 
+//tpi:dock changes memory that the emulator has and the bridge hasn't, so it is
+//picked up here: a 10-byte pre-header (42h 00h 24h, PMR1, PMR2...), then 'D', the
+//length, the text and a checksum. It takes effect when the firmware answers 1, OK.
+static z80_byte tspico_cmd[32];
+static int tspico_cmd_len=0;
+
+static void tspico_watch_dock(z80_byte reply){
+  int n=tspico_cmd_len;
+  if (n<=10) return;
+  tspico_cmd_len=0;
+  if (n!=22 || tspico_cmd[0]!=0x42 || strncasecmp((char *)&tspico_cmd[13],"tpi:dock",8) || reply!=1) return;
+  int mem=tspico_cmd[3]|(tspico_cmd[4]<<8);
+  int page=tspico_cmd[5]|(tspico_cmd[6]<<8);
+  if (mem==0) return;           //shows or swaps the setting: not modelled
+  timex_tspico_dock(mem,page);
+}
+
 void tspico_hook_out(z80_byte port,z80_byte value){
+  if (port==0x0F) tspico_cmd_len=0;
+  else if (tspico_cmd_len<(int)sizeof(tspico_cmd)) tspico_cmd[tspico_cmd_len++]=value;
   tspico_bridge_xfer((port==0x0F)?3:0, value);
 }
 z80_byte tspico_hook_in(z80_byte port){
-  return tspico_bridge_xfer((port==0x0F)?2:1, 0);
+  z80_byte v=tspico_bridge_xfer((port==0x0F)?2:1, 0);
+  if (port==0x0E) tspico_watch_dock(v);
+  return v;
 }
 
 z80_byte lee_puerto_spectrum(z80_byte puerto_h,z80_byte puerto_l)

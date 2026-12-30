@@ -17,6 +17,8 @@ What this branch (`tspico-device`) adds to upstream:
   `MEGABANK_FILE` or `MEGABANK` is set: see [MEGABANK.md](MEGABANK.md).
 - **The 1987 video digitizer** (Sinc-Link/SMUG) on port 00h, fed a still
   picture, off unless `DIGITIZER_IMAGE` is set: see [DIGITIZER.md](DIGITIZER.md).
+- **Banked dock cartridges**: PicoCart `.dck` files of up to six banks, and the
+  TS-Pico's SRAM dock slots (`tpi:dock`): see [DOCK.md](DOCK.md).
 
 ## Running it
 
