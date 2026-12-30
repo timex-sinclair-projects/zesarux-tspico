@@ -423,6 +423,65 @@ void timex_init_memory_tables(void)
 }
 
 
+//What is in the dock: a plain cartridge (in the machine's own memory), a PicoCart
+//or a TS-Pico dock slot.
+
+//TS-Pico dock slots: 512 KB of SRAM as eight 64 KB images, numbered in 32 KB
+//pages. SAVE "tpi:dock" CODE 1,page puts one in the dock bank, where it is RAM;
+//any other setting takes the TS-Pico off the dock (its flash isn't modelled).
+static z80_byte *tspico_sram=NULL;
+static int tspico_page=-1;
+
+//PicoCart banked carts: a .dck with blocks for banks 1, 2... straight after bank 0.
+//Writing B0h+n to FFFFh in the dock selects bank n, and isn't stored. Other values,
+//and banks the file hasn't got, are ordinary writes. A reset leaves the bank alone.
+#define PICOCART_MAX_BANKS 6
+static z80_byte *picocart_mem=NULL;
+static z80_byte picocart_ram[PICOCART_MAX_BANKS];   //bit n: chunk n is RAM
+static int picocart_banks=0;                        //0: no PicoCart
+static int picocart_now=0;
+
+static void timex_map_dock(void)
+{
+	int i;
+	z80_byte *base=timex_ex_rom_mem_table[0]+65536;
+
+	if (tspico_page>=0) base=tspico_sram+tspico_page*32768;
+	else if (picocart_banks) base=picocart_mem+picocart_now*65536;
+
+	for (i=0;i<8;i++) timex_dock_rom_mem_table[i]=base+i*8192;
+	timex_set_memory_pages();
+}
+
+void timex_tspico_dock(int mem,int page)
+{
+	tspico_page=-1;
+
+	if (mem==1 && page>=0 && page<15) {
+		if (tspico_sram==NULL) tspico_sram=calloc(16,32768);
+		if (tspico_sram==NULL) cpu_panic("Cannot allocate TS-Pico SRAM");
+		tspico_page=page;
+	}
+
+	timex_map_dock();
+}
+
+//A write to a chunk that is paged to the dock. Returns 1 if the memory takes it
+int timex_dock_write(z80_int dir,z80_byte valor)
+{
+	if (tspico_page>=0) return 1;
+	if (!picocart_banks) return dir>=16384;     //plain cartridge: as it always was
+
+	if (dir==0xFFFF && picocart_banks>1 && (valor&0xF0)==0xB0 && (valor&15)<picocart_banks) {
+		picocart_now=valor&15;
+		timex_map_dock();
+		return 0;
+	}
+
+	return (picocart_ram[picocart_now]>>(dir>>13))&1;
+}
+
+
 //Inicializar cartucho con 255
 void timex_empty_dock_space(void)
 {
@@ -432,6 +491,11 @@ void timex_empty_dock_space(void)
 	int i;
 
 	z80_byte *puntero;
+
+	//Back to the machine's own dock memory
+	tspico_page=-1;
+	picocart_banks=picocart_now=0;
+	timex_map_dock();
 
 	puntero=timex_dock_rom_mem_table[0];
 
@@ -457,43 +521,60 @@ void timex_insert_dck_cartridge(char *filename)
                 return;
         }
 
-	//Leer primer byte identificador
-	z80_byte dck_id;
+	if (picocart_mem==NULL) picocart_mem=malloc(PICOCART_MAX_BANKS*65536);
+	if (picocart_mem==NULL) cpu_panic("Cannot allocate cartridge memory");
 
-        //int leidos=fread(mem,1,65535,ptr_cartridge);
-        fread(&dck_id,1,1,ptr_cartridge);
+	timex_empty_dock_space();
+	memset(picocart_mem,255,PICOCART_MAX_BANKS*65536);
+	memset(picocart_ram,0,sizeof(picocart_ram));
 
-	if (dck_id!=0) {
-		debug_printf (VERBOSE_ERR,"DCK with id 0x%02X not supported",dck_id);
+	//Each block is a bank number, 8 flags (bit 0: RAM, bit 1: 8 KB of data follows)
+	//and the data. Blocks before bank 0 (EXROM, HOME) are skipped
+	z80_byte header[9];
+	int banks=0;
+	char *error=NULL;
+
+	while (error==NULL && fread(header,1,9,ptr_cartridge)==9) {
+		int ours=(header[0]==banks);
+		int bloque;
+
+		if (banks && !ours) break;
+		if (ours && banks==PICOCART_MAX_BANKS) {
+			error="more than 6 banks";
+			break;
+		}
+
+		for (bloque=0;bloque<8 && error==NULL;bloque++) {
+			z80_byte flags=header[1+bloque];
+			if (flags>3) {
+				error="unknown type of 8 KB block";
+				break;
+			}
+			if (ours && (flags&1)) picocart_ram[banks]|=1<<bloque;
+			if (!(flags&2)) continue;
+			if (!ours) fseek(ptr_cartridge,8192,SEEK_CUR);
+			//A plain cartridge may be cut short, as it always could
+			else if (fread(picocart_mem+banks*65536+bloque*8192,1,8192,ptr_cartridge)!=8192 && banks) error="file cut short";
+		}
+
+		if (ours) banks++;
+	}
+
+	fclose(ptr_cartridge);
+
+	if (error==NULL && banks==0) error="no dock bank";
+	if (error!=NULL) {
+		debug_printf (VERBOSE_ERR,"DCK not supported: %s",error);
 		return;
 	}
 
-	//flags para cada bloque de 8
-	z80_byte block_flags[8];
-	fread(block_flags,1,8,ptr_cartridge);
+	debug_printf (VERBOSE_INFO,"Cartridge with %d bank(s)",banks);
 
-	//Leer cada bloque de 8 si conviene
-
-	int bloque;
-
-	for (bloque=0;bloque<8;bloque++) {
-		if (block_flags[bloque]!=0) {
-			if (block_flags[bloque]==2) {
-				//Leer 8kb
-				int segmento=bloque*8192;
-				debug_printf (VERBOSE_DEBUG,"Loading 8kb block at Segment %04XH-%04XH",segmento,segmento+8191);
-				fread(timex_dock_rom_mem_table[bloque],1,8192,ptr_cartridge);
-			}
-
-			else {
-				debug_printf (VERBOSE_ERR,"8 KB block with id 0x%02X not supported",block_flags[bloque]);
-				return;
-			}
-		}
+	if (banks>1 || picocart_ram[0]) {
+		picocart_banks=banks;
+		timex_map_dock();
 	}
-
-
-        fclose(ptr_cartridge);
+	else memcpy(timex_dock_rom_mem_table[0],picocart_mem,65536);
 
 
         if (noautoload.v==0) {

@@ -44,6 +44,8 @@ extern void timex_set_memory_pages(void);
 extern void timex_init_memory_tables(void);
 
 extern z80_byte timex_type_memory_paged[];
+extern int timex_dock_write(z80_int dir,z80_byte valor);
+extern void timex_tspico_dock(int mem,int page);
 
 //Tipos de memoria mapeadas
 //0=rom
